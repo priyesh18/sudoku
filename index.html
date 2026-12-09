@@ -102,7 +102,19 @@
   .opt[aria-pressed="true"] { background: var(--ink); color: var(--surface); }
   .opt[aria-pressed="true"] small { color: inherit; opacity: .75; }
   .lvl { color: #fff; } .lvl small { color: #fff; opacity: .85; }
-  #status { color: var(--muted); min-height: 1.4em; margin: 0 0 8px; }
+  #status, #lobbyStatus { color: var(--muted); min-height: 1.4em; margin: 0 0 8px; }
+
+  /* race */
+  .players { list-style: none; margin: 0 0 12px; padding: 0; display: grid; gap: 6px; }
+  .players li { display: flex; justify-content: space-between; gap: 8px; padding: 8px 12px; border-radius: 12px; font-weight: 700;
+    background: linear-gradient(90deg, color-mix(in srgb, var(--accent) 30%, var(--surface)) var(--p, 0%), var(--peer) 0); }
+  .players li.gone { opacity: .5; }
+  .players small { font-weight: 600; color: var(--muted); font-variant-numeric: tabular-nums; }
+  #raceBtn { width: 100%; margin-bottom: 14px; }
+  #rivals { width: min(100%, 520px); grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); margin: 0; }
+  .players[hidden] { display: none; }
+  #rivals li { padding: 4px 10px; font-size: 13px; }
+  #nameIn { font: inherit; width: 100%; min-height: 44px; margin: 4px 0 12px; padding: 0 12px; border-radius: 12px; border: 2px solid var(--line); background: var(--bg); color: var(--ink); -webkit-user-select: text; user-select: text; }
 
   .pop { animation: pop .3s; }
   .shine { animation: shine .7s both; animation-delay: var(--d); }
@@ -121,6 +133,7 @@
     <span id="timer">00:00</span>
     <span id="lives"></span>
   </header>
+  <ol id="rivals" class="players" aria-label="Race standings" hidden></ol>
   <main>
     <div id="grid" role="group" aria-label="Sudoku board"></div>
     <section id="hint" hidden aria-live="polite">
@@ -148,6 +161,7 @@
       <button class="opt" data-mode="normal">Normal <small>3 mistakes · free hints</small></button>
       <button class="opt" data-mode="hardcore">Hardcore <small>5 lives for mistakes + hints</small></button>
     </div>
+    <button class="opt" id="raceBtn" aria-pressed="false">🏁 Race friends <small>live, same puzzle, up to 8</small></button>
     <div class="choice" id="levels"></div>
     <p id="status"></p>
     <button id="newCancel" class="btn">Cancel</button>
@@ -156,9 +170,23 @@
   <dialog id="endDlg">
     <h2 id="endTitle"></h2>
     <p id="endText"></p>
+    <ol id="standings" class="players" aria-live="polite" hidden></ol>
     <div class="row">
       <button id="retryBtn" class="btn">Retry this puzzle</button>
       <button id="againBtn" class="btn primary">New game</button>
+      <button id="leaveBtn" class="btn">Leave race</button>
+    </div>
+  </dialog>
+
+  <dialog id="lobbyDlg">
+    <h2>🏁 Race</h2>
+    <label>Your name<input id="nameIn" maxlength="20" autocomplete="nickname"></label>
+    <ol id="lobbyList" class="players" aria-live="polite"></ol>
+    <p id="lobbyStatus" aria-live="polite"></p>
+    <div class="row">
+      <button id="startBtn" class="btn primary">Start</button>
+      <button id="shareBtn" class="btn">Share link</button>
+      <button id="lobbyLeave" class="btn">Leave</button>
     </div>
   </dialog>
 

@@ -19,6 +19,11 @@ const list = (a) => (a.length < 2 ? `${a[0]}` : `${a.slice(0, -1).join(", ")} an
 export const cellName = (i) => `R${R(i) + 1}C${C(i) + 1}`;
 export const unitName = (u) => (u < 9 ? `row ${u + 1}` : u < 18 ? `column ${u - 8}` : `box ${u - 17}`);
 
+// A finished board: every row, column and box holds 1-9, and no given was changed. Needs no solution.
+export const isSolved = (puzzle, values) =>
+  Array.isArray(values) && values.length === 81 && puzzle.every((d, i) => !d || values[i] === d) &&
+  UNITS.every((u) => new Set(u.map((i) => values[i])).size === 9 && u.every((i) => values[i] >= 1 && values[i] <= 9));
+
 const seen = (v, i) => PEERS[i].reduce((m, p) => m | bit(v[p]), 0) & ALL;
 export const candidates = (v) => v.map((d, i) => (d ? 0 : ALL & ~seen(v, i)));
 
