@@ -370,7 +370,8 @@ function render() {
 // ---- wiring
 $("undoBtn").onclick = undo;
 $("eraseBtn").onclick = erase;
-$("notesBtn").onclick = () => { notesMode = !notesMode; render(); };
+// Turning notes off deselects, so the next digit can't land as a real guess by accident.
+$("notesBtn").onclick = () => { notesMode = !notesMode; if (!notesMode) sel = -1; render(); };
 $("hintBtn").onclick = hint;
 $("hintMore").onclick = hintMore;
 $("hintApply").onclick = hintApply;
