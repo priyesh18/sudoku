@@ -1,24 +1,32 @@
-import { PEERS, UNITS, LEVELS, cellName, nextHint } from "./sudoku.js";
+import { PEERS, UNITS, LEVELS, cellName, nextHint, solve } from "./sudoku.js";
 
 const $ = (id) => document.getElementById(id);
 const LIVES = { normal: 3, hardcore: 5 };
+const RACE_HINTS = 3, HINT_PENALTY = 30000;
 const COLORS = ["#22c55e", "#3b82f6", "#f97316", "#d946ef"];
+const RACE_URL = location.hostname === "localhost" ? "ws://localhost:8787" : "wss://sudoku-race.safal-priyesh.workers.dev";
 const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const store = {
   get: (k) => { try { return JSON.parse(localStorage.getItem(k)); } catch { return null; } },
   set: (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)); } catch {} },
 };
 const fmt = (ms) => { const s = Math.floor(ms / 1000); return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`; };
+const ME = store.get("sudoku-player") ?? crypto.randomUUID();
+store.set("sudoku-player", ME);
 
-let S = store.get("sudoku-game"); // the whole game; saved on every change
+// A race lives in the URL (#race=CODE) and its own save, so the solo game in sudoku-game survives it.
+let raceCode = location.hash.match(/^#race=([A-Z0-9]{4,12})$/)?.[1] ?? null;
+let S = raceCode ? store.get("sudoku-race-game") : store.get("sudoku-game"); // the whole game; saved on every change
+if (raceCode && S?.race?.code !== raceCode) S = null;
 let sel = -1, focusDigit = 0, notesMode = false, flash = null, popped = -1, shine = [];
-let chosenMode = S?.mode ?? "normal";
-const save = () => S && store.set("sudoku-game", S);
-const commit = () => { save(); render(); };
+let chosenMode = S?.mode ?? "normal", raceOn = false, rematch = false;
+let ws = null, room = null, raceStart = 0, creating = null, refused = false, synced = false;
+const save = () => S && store.set(S.race ? "sudoku-race-game" : "sudoku-game", S);
+const commit = () => { save(); render(); report(); };
 
 const fresh = (level, mode, puzzle, solution) => ({
   level, mode, puzzle, solution, values: puzzle.slice(), notes: Array(81).fill(0),
-  lives: LIVES[mode], elapsed: 0, undo: [], status: "playing", hint: null,
+  lives: LIVES[mode], elapsed: 0, undo: [], status: "playing", hint: null, hintsUsed: 0,
 });
 
 // ---- build the board and keypad once
@@ -78,10 +86,13 @@ function undo() {
 }
 
 // ---- hints: nudge → technique → reasoning → place
+const hintsLeft = () => (S.race ? RACE_HINTS - S.hintsUsed : Infinity);
 function hint() {
   if (!playing()) return;
   if (S.hint) return hintMore();
+  if (hintsLeft() <= 0) return;
   if (S.mode === "hardcore") { if (S.lives <= 1) return; S.lives--; }
+  if (S.race) S.hintsUsed++; // each opened hint adds HINT_PENALTY to the race time
   S.hint = { ...nextHint(S.values, S.solution), step: 0 };
   commit();
 }
@@ -94,16 +105,19 @@ function hintApply() {
 // ---- game end
 function end(status) {
   S.status = status; S.hint = null;
+  const time = S.elapsed + (S.hintsUsed ?? 0) * HINT_PENALTY;
   const key = `${S.level}-${S.mode}`, best = store.get("sudoku-best") ?? {};
-  const won = status === "won", record = won && !(best[key] <= S.elapsed);
-  if (record) { best[key] = S.elapsed; store.set("sudoku-best", best); }
+  const won = status === "won", record = won && !(best[key] <= time);
+  if (record) { best[key] = time; store.set("sudoku-best", best); }
+  if (S.race) send(won ? { type: "finish", values: S.values, hints: S.hintsUsed } : { type: "out" });
   $("endTitle").textContent = won ? "Solved! 🎉" : "Out of lives";
   $("endText").textContent = won
-    ? `${LEVELS[S.level]} · ${S.mode === "hardcore" ? "Hardcore" : "Normal"} in ${fmt(S.elapsed)}. ${record ? "New best time!" : `Best: ${fmt(best[key])}`}`
-    : "That puzzle got you. Try it again from the start, or pick a new one.";
-  $("retryBtn").hidden = won;
+    ? `${LEVELS[S.level]} · ${S.mode === "hardcore" ? "Hardcore" : "Normal"} in ${fmt(time)}${S.hintsUsed ? ` (incl. ${S.hintsUsed} × 30s hints)` : ""}. ${record ? "New best time!" : `Best: ${fmt(best[key])}`}`
+    : S.race ? "You're out of this race. Watch how the others do." : "That puzzle got you. Try it again from the start, or pick a new one.";
+  $("retryBtn").hidden = won || !!S.race;
   save();
-  $("endDlg").showModal();
+  render();
+  if (!$("endDlg").open) $("endDlg").showModal();
   if (won) confetti();
 }
 
@@ -123,6 +137,8 @@ const worker = new Worker("worker.js", { type: "module" });
 function openNew() {
   const best = store.get("sudoku-best") ?? {};
   for (const b of $("modes").children) b.setAttribute("aria-pressed", b.dataset.mode === chosenMode);
+  $("raceBtn").setAttribute("aria-pressed", raceOn);
+  $("raceBtn").hidden = rematch;
   $("levels").replaceChildren(...LEVELS.map((name, level) => {
     const b = document.createElement("button");
     b.className = "opt lvl"; b.style.background = COLORS[level];
@@ -132,30 +148,167 @@ function openNew() {
     return b;
   }));
   $("status").textContent = "";
-  $("newCancel").hidden = !playing();
+  $("newCancel").hidden = !playing() && !rematch;
   if (!$("newDlg").open) $("newDlg").showModal();
 }
 function start(level) {
   $("status").textContent = "Making a puzzle…";
   for (const b of $("levels").children) b.disabled = true;
+  const [re, race] = [rematch, raceOn]; // closing newDlg resets `rematch`
   worker.onmessage = ({ data }) => {
+    $("newDlg").close();
+    const game = { puzzle: data.puzzle, level, mode: chosenMode };
+    if (re) return send({ type: "rematch", ...game });
+    if (race) return joinRace(newCode(), game);
     S = fresh(level, chosenMode, data.puzzle, data.solution);
     sel = -1;
-    $("newDlg").close();
     commit();
   };
   worker.postMessage(level);
 }
 for (const b of $("modes").children) b.onclick = () => { chosenMode = b.dataset.mode; openNew(); };
-$("newDlg").addEventListener("cancel", (e) => { if (!playing()) e.preventDefault(); }); // no game to go back to
+$("raceBtn").onclick = () => { raceOn = !raceOn; openNew(); };
+$("newDlg").addEventListener("cancel", (e) => { if (!playing() && !rematch) e.preventDefault(); }); // no game to go back to
+$("newDlg").addEventListener("close", () => { rematch = false; });
 $("newCancel").onclick = () => $("newDlg").close();
-$("newBtn").onclick = openNew;
+$("newBtn").onclick = () => {
+  if (S?.race && playing() && !confirm("Leave this race? You'll be marked out.")) return;
+  if (S?.race) leaveRace();
+  openNew();
+};
 $("retryBtn").onclick = () => { S = fresh(S.level, S.mode, S.puzzle, S.solution); sel = -1; $("endDlg").close(); commit(); };
-$("againBtn").onclick = () => { $("endDlg").close(); openNew(); };
+$("againBtn").onclick = () => {
+  if (S?.race) { rematch = true; return openNew(); } // newDlg opens above the end dialog
+  $("endDlg").close(); openNew();
+};
 $("endDlg").addEventListener("cancel", (e) => e.preventDefault());
+
+// ---- race: one WebSocket to the room; the server's `state` message is the only thing we render from
+const newCode = () => Array.from(crypto.getRandomValues(new Uint8Array(6)), (b) => "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"[b % 32]).join("");
+const send = (msg) => ws?.readyState === WebSocket.OPEN && ws.send(JSON.stringify(msg));
+const myName = () => store.get("sudoku-name") ?? "";
+
+function joinRace(code, game = null) {
+  raceCode = code; creating = game; refused = false; room = null; raceStart = 0;
+  history.replaceState(null, "", `#race=${code}`);
+  $("lobbyStatus").textContent = "Connecting…";
+  renderRace();
+  if (!S?.race && !$("lobbyDlg").open) $("lobbyDlg").showModal(); // a reloaded race game keeps playing while we reconnect
+  connect();
+}
+
+function connect() {
+  const sock = (ws = new WebSocket(`${RACE_URL}/room/${raceCode}`));
+  sock.onopen = () => { synced = false; send({ type: "join", id: ME, name: myName(), ...creating }); };
+  sock.onmessage = (e) => onState(JSON.parse(e.data));
+  // Phones drop sockets when they sleep: keep coming back with the same id until we leave.
+  sock.onclose = () => { if (ws === sock && raceCode && !refused) setTimeout(() => ws === sock && connect(), 2000); };
+}
+
+function leaveRace() {
+  if (S?.race && playing()) send({ type: "out" });
+  const sock = ws;
+  ws = null; raceCode = null; room = null; creating = null;
+  sock?.close();
+  store.set("sudoku-race-game", null);
+  history.replaceState(null, "", location.pathname + location.search);
+  for (const d of ["lobbyDlg", "endDlg"]) $(d).close();
+  S = store.get("sudoku-game"); sel = -1; chosenMode = S?.mode ?? chosenMode;
+  render();
+  if (!S) openNew();
+}
+
+function onState(st) {
+  if (st.error) {
+    if (!room) { refused = true; ws?.close(); } // our join was turned away
+    $("lobbyStatus").textContent = st.error;
+    if (!$("lobbyDlg").open && !room) $("lobbyDlg").showModal();
+    return;
+  }
+  room = st; creating = null;
+  const mine = st.players.some((p) => p.id === ME);
+  if (st.phase !== "lobby" && mine && S?.race?.round !== st.round) {
+    // A new round (first start or a rematch): everyone builds the board from the server's puzzle.
+    S = fresh(st.level, st.mode, st.puzzle, solve(st.puzzle));
+    S.race = { code: raceCode, round: st.round };
+    S.status = "waiting";
+    sel = -1; notesMode = false;
+    for (const d of ["newDlg", "endDlg"]) $(d).close();
+    save();
+  }
+  if (st.startIn != null) raceStart = Date.now() + st.startIn;
+  if (S?.race?.round === st.round && !synced) {
+    // Catch the server up once after each (re)connect; it ignores anything it already has.
+    synced = true;
+    const me = st.players.find((p) => p.id === ME);
+    if (S.status === "won" && me?.ms == null) send({ type: "finish", values: S.values, hints: S.hintsUsed });
+    else if (S.status === "lost" && !me?.out) send({ type: "out" });
+    else report();
+  }
+  const inLobby = st.phase === "lobby" || (S?.race && S.status === "waiting");
+  if (inLobby && !$("lobbyDlg").open) $("lobbyDlg").showModal();
+  if (!inLobby && mine && $("lobbyDlg").open) $("lobbyDlg").close();
+  render();
+}
+
+// Send our progress; cheap enough to do on every change.
+function report() {
+  if (!S?.race || S.status !== "playing") return;
+  const hintLives = S.mode === "hardcore" ? S.hintsUsed : 0;
+  send({ type: "progress", filled: S.values.filter(Boolean).length, mistakes: LIVES[S.mode] - S.lives - hintLives, hints: S.hintsUsed });
+}
+
+function playerRows(lobby) {
+  return room.players.map((p) => {
+    const li = document.createElement("li"), name = document.createElement("span"), info = document.createElement("small");
+    name.textContent = `${p.id === room.host ? "👑 " : ""}${p.name}${p.id === ME ? " (you)" : ""}`; // names come from other players: text only
+    info.textContent = lobby ? (p.online ? "" : "left")
+      : p.time != null ? `✓ ${fmt(p.time)}${p.hints ? ` (${p.hints} hint${p.hints > 1 ? "s" : ""})` : ""}`
+      : p.out ? "✗ out" : !p.online ? "left" : `${p.filled}/81${p.mistakes ? ` · ${p.mistakes}✗` : ""}`;
+    li.className = p.online || p.time != null ? "" : "gone";
+    li.style.setProperty("--p", `${lobby ? 0 : Math.round((p.filled / 81) * 100)}%`);
+    li.append(name, info);
+    return li;
+  });
+}
+
+function renderRace() {
+  const racing = !!(S?.race && room && S.status !== "waiting");
+  $("rivals").hidden = !racing || $("endDlg").open;
+  $("standings").hidden = !S?.race;
+  $("leaveBtn").hidden = !S?.race;
+  $("againBtn").textContent = S?.race ? "Rematch" : "New game";
+  $("againBtn").hidden = !!S?.race && !(room?.host === ME && room.phase === "over");
+  $("nameIn").value ||= myName();
+  if (!room) return $("lobbyList").replaceChildren();
+  const lobby = room.phase === "lobby";
+  $("rivals").replaceChildren(...playerRows(false));
+  $("standings").replaceChildren(...playerRows(false));
+  $("lobbyList").replaceChildren(...playerRows(lobby));
+  const host = room.host === ME, online = room.players.filter((p) => p.online).length;
+  $("startBtn").hidden = !host || !lobby;
+  $("startBtn").disabled = online < 2;
+  $("shareBtn").hidden = !lobby;
+  if (lobby) $("lobbyStatus").textContent = !host ? "Waiting for the host to start…" : online < 2 ? "Share the link with friends, then press Start." : "Everyone in? Press Start.";
+  if (room.phase === "over" && S?.race) $("endTitle").textContent = S.status === "won" ? "Race over 🏁" : $("endTitle").textContent;
+}
+
+$("startBtn").onclick = () => send({ type: "start" });
+$("lobbyLeave").onclick = leaveRace;
+$("leaveBtn").onclick = leaveRace;
+$("lobbyDlg").addEventListener("cancel", (e) => e.preventDefault());
+$("nameIn").onchange = () => { store.set("sudoku-name", $("nameIn").value.trim()); send({ type: "name", name: $("nameIn").value }); };
+$("shareBtn").onclick = async () => {
+  const url = location.href;
+  try {
+    if (navigator.share) await navigator.share({ title: "Race me at sudoku", url });
+    else { await navigator.clipboard.writeText(url); $("lobbyStatus").textContent = "Link copied. Send it to your friends."; }
+  } catch {} // share sheet dismissed
+};
 
 // ---- render
 function render() {
+  renderRace();
   if (!S) return;
   document.body.dataset.level = S.level;
   $("levelName").textContent = LEVELS[S.level];
@@ -166,7 +319,9 @@ function render() {
 
   const h = S.hint, region = new Set(h?.region), focus = new Set(h?.step >= 2 ? h.focus : []);
   const selVal = sel >= 0 ? S.values[sel] : focusDigit;
+  const hide = S.status === "waiting"; // no peeking at the puzzle during the countdown
   cells.forEach((el, i) => {
+    if (hide) { el.className = "cell"; el.textContent = ""; el.setAttribute("aria-label", cellName(i)); return; }
     const v = S.values[i], bad = flash?.i === i;
     el.className = "cell" +
       (S.puzzle[i] ? " given" : "") +
@@ -195,8 +350,9 @@ function render() {
   document.body.classList.toggle("notes-on", notesMode);
   $("notesBtn").setAttribute("aria-pressed", notesMode);
   $("undoBtn").disabled = !playing() || !S.undo.length;
-  $("hintBtn").innerHTML = S.mode === "hardcore" && !h ? "💡 Hint<small>costs 1 ♥</small>" : "💡 Hint";
-  $("hintBtn").disabled = !playing() || (S.mode === "hardcore" && !h && S.lives <= 1);
+  const cost = [S.race && `${hintsLeft()} left · +30s`, S.mode === "hardcore" && "costs 1 ♥"].filter(Boolean).join(" · ");
+  $("hintBtn").innerHTML = !h && cost ? `💡 Hint<small>${cost}</small>` : "💡 Hint";
+  $("hintBtn").disabled = !playing() || (!h && (hintsLeft() <= 0 || (S.mode === "hardcore" && S.lives <= 1)));
 
   $("hint").hidden = !h;
   if (h) {
@@ -234,17 +390,33 @@ addEventListener("keydown", (e) => {
   }
 });
 
-// Timer only runs while the game is visible and no dialog is up.
+// Solo: the timer only runs while the game is visible and no dialog is up.
+// Race: wall time since the shared start, never paused. Ticks 4×/s so the countdown releases everyone on time.
 setInterval(() => {
+  if (S?.race && raceStart) {
+    const now = Date.now();
+    if (S.status === "waiting") {
+      if (now < raceStart) return void ($("lobbyStatus").textContent = `Starting in ${Math.ceil((raceStart - now) / 1000)}…`);
+      S.status = "playing";
+      $("lobbyDlg").close();
+      commit();
+    }
+    if (playing()) { S.elapsed = now - raceStart; $("timer").textContent = fmt(S.elapsed); }
+    return;
+  }
   if (!playing() || document.hidden || document.querySelector("dialog[open]")) return;
-  S.elapsed += 1000;
+  S.elapsed += 250;
   $("timer").textContent = fmt(S.elapsed);
-}, 1000);
-addEventListener("visibilitychange", save);
+}, 250);
+addEventListener("visibilitychange", () => {
+  save();
+  if (!document.hidden && raceCode && !refused && ws?.readyState !== WebSocket.OPEN && ws?.readyState !== WebSocket.CONNECTING) connect();
+});
 addEventListener("pagehide", save);
 
 if ("serviceWorker" in navigator) navigator.serviceWorker.register("sw.js");
 
 render();
-if (!S) openNew();
-else if (S.status !== "playing") end(S.status);
+if (raceCode) joinRace(raceCode);
+else if (!S) openNew();
+if (S && S.status !== "playing" && S.status !== "waiting") end(S.status);
